@@ -623,6 +623,324 @@ raise SystemExit(0)
 PY
 }
 
+# --- Host GPU performance & throttle preflight helper ---
+# Runs a tiny ~0.2s GEMM + nvidia-smi clock/power-cap check to detect
+# hardware/host-throttled GPUs (e.g. stuck SW Power Cap / low TFLOPS).
+# Always exits 0 (non-blocking) and emits one compact JSON line.
+gpu_perf_probe_json() {
+  python - <<'PY'
+import json
+import os
+import subprocess
+import threading
+import time
+
+THROTTLE_BITS = (
+    (0x1, "GpuIdle"),
+    (0x2, "ApplicationsClocksSetting"),
+    (0x4, "SwPowerCap"),
+    (0x8, "HwSlowdown"),
+    (0x10, "SyncBoost"),
+    (0x20, "SwThermalSlowdown"),
+    (0x40, "HwThermalSlowdown"),
+    (0x80, "HwPowerBrakeSlowdown"),
+    (0x100, "DisplayClockSetting"),
+)
+BAD_THROTTLE_REASONS = {
+    "SwPowerCap",
+    "HwSlowdown",
+    "SwThermalSlowdown",
+    "HwThermalSlowdown",
+    "HwPowerBrakeSlowdown",
+}
+EXPECTED_BF16_TFLOPS = (
+    ("RTX 5090", 190.0),
+    ("RTX 5080", 100.0),
+    ("RTX 5070 Ti", 80.0),
+    ("RTX 5070", 55.0),
+    ("RTX PRO 6000", 220.0),
+    ("RTX 4090", 145.0),
+    ("RTX 4080 SUPER", 85.0),
+    ("RTX 4080", 80.0),
+    ("RTX 4070 Ti SUPER", 70.0),
+    ("RTX 4070 Ti", 65.0),
+    ("RTX 4070", 48.0),
+    ("RTX 3090", 58.0),
+    ("RTX 3080", 48.0),
+    ("RTX 6000 Ada", 155.0),
+    ("RTX 5000 Ada", 105.0),
+    ("RTX 4000 Ada", 50.0),
+    ("RTX 2000 Ada", 22.0),
+    ("L40S", 155.0),
+    ("L40", 145.0),
+    ("L4", 50.0),
+    ("H200", 450.0),
+    ("H100", 420.0),
+    ("B200", 650.0),
+    ("A100", 220.0),
+    ("A40", 115.0),
+    ("RTX A6000", 115.0),
+    ("RTX A5000", 85.0),
+    ("RTX A4500", 72.0),
+    ("RTX A4000", 58.0),
+)
+
+def _is_truthy(val) -> bool:
+    return str(val or "").strip().lower() in {"1", "true", "yes", "on"}
+
+def _parse_float(raw):
+    text = str(raw or "").strip()
+    if not text or text.upper() in {"N/A", "[N/A]", "NOT SUPPORTED", "[NOT SUPPORTED]"}:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+def _parse_int(raw):
+    val = _parse_float(raw)
+    return int(round(val)) if val is not None else None
+
+def _decode_throttle_mask(raw):
+    text = str(raw or "").strip()
+    if not text or text.upper() in {"N/A", "[N/A]", "NOT SUPPORTED", "[NOT SUPPORTED]"}:
+        return []
+    try:
+        mask = int(text, 16) if text.lower().startswith("0x") else int(text)
+    except ValueError:
+        return []
+    return [name for bit, name in THROTTLE_BITS if mask & bit]
+
+def _lookup_expected_tflops(gpu_name):
+    if not gpu_name:
+        return None
+    upper_name = gpu_name.upper()
+    for needle, baseline in EXPECTED_BF16_TFLOPS:
+        if needle.upper() in upper_name:
+            return baseline
+    return None
+
+def _query_smi():
+    fields = (
+        "name,clocks.current.sm,clocks.max.sm,power.draw,power.limit,"
+        "temperature.gpu,pstate,clocks_event_reasons.active,utilization.gpu"
+    )
+    out = subprocess.check_output(
+        ["nvidia-smi", f"--query-gpu={fields}", "--format=csv,noheader,nounits"],
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=4,
+    )
+    rows = [line.strip() for line in out.splitlines() if line.strip()]
+    if not rows:
+        return None
+    parts = [p.strip() for p in rows[0].split(",")]
+    if len(parts) < 9:
+        return None
+    return {
+        "name": parts[0] or None,
+        "sm_clock_mhz": _parse_int(parts[1]),
+        "max_sm_clock_mhz": _parse_int(parts[2]),
+        "power_draw_w": _parse_float(parts[3]),
+        "power_limit_w": _parse_float(parts[4]),
+        "temp_c": _parse_int(parts[5]),
+        "pstate": parts[6] or None,
+        "throttle_reasons": _decode_throttle_mask(parts[7]),
+        "gpu_util": _parse_int(parts[8]) or 0,
+    }
+
+result = {
+    "status": "ok",
+    "throttled": False,
+    "gpu_name": None,
+    "dtype": None,
+    "gemm_size": None,
+    "measured_tflops": None,
+    "expected_tflops": None,
+    "compute_pct": None,
+    "sm_clock_mhz": None,
+    "max_sm_clock_mhz": None,
+    "sm_clock_pct": None,
+    "idle_sm_clock_mhz": None,
+    "idle_power_draw_w": None,
+    "idle_throttle_reasons": [],
+    "power_draw_w": None,
+    "power_limit_w": None,
+    "temp_c": None,
+    "pstate": None,
+    "load_throttle_reasons": [],
+    "reasons": [],
+    "reason": None,
+}
+
+if _is_truthy(os.environ.get("SKIP_GPU_PERF_CHECK")):
+    result["status"] = "skipped"
+    result["reason"] = "SKIP_GPU_PERF_CHECK enabled"
+    print(json.dumps(result, ensure_ascii=False))
+    raise SystemExit(0)
+
+if _is_truthy(os.environ.get("FORCE_GPU_THROTTLE")):
+    result.update({
+        "status": "gpu_throttled",
+        "throttled": True,
+        "gpu_name": "NVIDIA GeForce RTX 5090",
+        "dtype": "bf16",
+        "gemm_size": 8192,
+        "measured_tflops": 54.6,
+        "expected_tflops": 190.0,
+        "compute_pct": 29,
+        "sm_clock_mhz": 1147,
+        "max_sm_clock_mhz": 3090,
+        "sm_clock_pct": 37,
+        "idle_sm_clock_mhz": 180,
+        "idle_power_draw_w": 56.2,
+        "idle_throttle_reasons": ["SwPowerCap"],
+        "power_draw_w": 172.8,
+        "power_limit_w": 500.0,
+        "temp_c": 42,
+        "pstate": "P1",
+        "load_throttle_reasons": ["SwPowerCap"],
+        "reasons": [
+            "compute performance is 29% of normal (54.6 vs ~190.0 TFLOPS bf16)",
+            "stuck throttle flags at idle (SwPowerCap)",
+            "SM clock clamped to 1147/3090 MHz (37%) under load (SwPowerCap)",
+        ],
+        "reason": "compute performance is 29% of normal (54.6 vs ~190.0 TFLOPS bf16); stuck throttle flags at idle (SwPowerCap); SM clock clamped to 1147/3090 MHz (37%) under load (SwPowerCap)",
+    })
+    print(json.dumps(result, ensure_ascii=False))
+    raise SystemExit(0)
+
+try:
+    idle = _query_smi()
+except Exception:
+    idle = None
+
+if idle:
+    result["gpu_name"] = idle["name"]
+    result["idle_sm_clock_mhz"] = idle["sm_clock_mhz"]
+    result["max_sm_clock_mhz"] = idle["max_sm_clock_mhz"]
+    result["idle_power_draw_w"] = round(idle["power_draw_w"], 1) if idle["power_draw_w"] is not None else None
+    result["power_limit_w"] = round(idle["power_limit_w"], 1) if idle["power_limit_w"] is not None else None
+    result["idle_throttle_reasons"] = idle["throttle_reasons"]
+    result["sm_clock_mhz"] = idle["sm_clock_mhz"]
+    result["power_draw_w"] = result["idle_power_draw_w"]
+    result["temp_c"] = idle["temp_c"]
+    result["pstate"] = idle["pstate"]
+
+try:
+    import torch
+    if not torch.cuda.is_available():
+        result["reason"] = "torch.cuda.is_available() is False"
+        print(json.dumps(result, ensure_ascii=False))
+        raise SystemExit(0)
+
+    if not result["gpu_name"]:
+        result["gpu_name"] = torch.cuda.get_device_name(0)
+
+    cc_major, _ = torch.cuda.get_device_capability(0)
+    dtype = torch.bfloat16 if cc_major >= 8 else torch.float16
+    result["dtype"] = "bf16" if dtype == torch.bfloat16 else "fp16"
+
+    free_bytes, _ = torch.cuda.mem_get_info(0)
+    n = 8192 if free_bytes >= 600 * 1024 * 1024 else 4096
+    result["gemm_size"] = n
+
+    x = y = z = None
+    load_samples = []
+    stop_event = threading.Event()
+
+    def _sample_loop():
+        while not stop_event.is_set():
+            try:
+                s = _query_smi()
+                if s:
+                    load_samples.append(s)
+            except Exception:
+                pass
+            stop_event.wait(0.05)
+
+    try:
+        x = torch.randn(n, n, device="cuda", dtype=dtype)
+        y = torch.randn(n, n, device="cuda", dtype=dtype)
+        monitor = threading.Thread(target=_sample_loop, daemon=True)
+        monitor.start()
+        try:
+            for _ in range(3):
+                z = torch.matmul(x, y)
+            torch.cuda.synchronize()
+            iters = 12
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                z = torch.matmul(x, y)
+            torch.cuda.synchronize()
+            dt = time.perf_counter() - t0
+        finally:
+            stop_event.set()
+            monitor.join(timeout=1.0)
+
+        if dt > 0:
+            tflops = (iters * 2 * (n ** 3)) / dt / 1e12
+            result["measured_tflops"] = round(tflops, 1)
+    finally:
+        del x, y, z
+        torch.cuda.empty_cache()
+
+    if load_samples:
+        best = max(
+            load_samples,
+            key=lambda s: (s.get("gpu_util") or 0, s.get("power_draw_w") or 0.0, s.get("sm_clock_mhz") or 0),
+        )
+        result["sm_clock_mhz"] = best["sm_clock_mhz"]
+        result["max_sm_clock_mhz"] = best["max_sm_clock_mhz"] or result["max_sm_clock_mhz"]
+        result["power_draw_w"] = round(best["power_draw_w"], 1) if best["power_draw_w"] is not None else result["power_draw_w"]
+        result["power_limit_w"] = round(best["power_limit_w"], 1) if best["power_limit_w"] is not None else result["power_limit_w"]
+        result["temp_c"] = best["temp_c"] if best["temp_c"] is not None else result["temp_c"]
+        result["pstate"] = best["pstate"] or result["pstate"]
+        result["load_throttle_reasons"] = best["throttle_reasons"]
+except Exception as exc:
+    result["reason"] = f"gpu perf probe error: {exc}"
+    print(json.dumps(result, ensure_ascii=False))
+    raise SystemExit(0)
+
+expected = _lookup_expected_tflops(result["gpu_name"])
+result["expected_tflops"] = expected
+if expected and result["measured_tflops"] is not None:
+    result["compute_pct"] = int(round((result["measured_tflops"] / expected) * 100.0))
+
+if result["sm_clock_mhz"] is not None and result["max_sm_clock_mhz"]:
+    result["sm_clock_pct"] = int(round((result["sm_clock_mhz"] / result["max_sm_clock_mhz"]) * 100.0))
+
+reasons = []
+if result["compute_pct"] is not None and result["compute_pct"] < 65:
+    reasons.append(
+        f"compute performance is {result['compute_pct']}% of normal "
+        f"({result['measured_tflops']} vs ~{expected} TFLOPS {result['dtype']})"
+    )
+
+idle_bad = [r for r in result["idle_throttle_reasons"] if r in BAD_THROTTLE_REASONS]
+if idle_bad and (result["compute_pct"] is None or result["compute_pct"] < 85):
+    reasons.append(f"stuck throttle flags at idle ({', '.join(idle_bad)})")
+
+load_bad = [r for r in result["load_throttle_reasons"] if r in BAD_THROTTLE_REASONS]
+if result["sm_clock_pct"] is not None and result["sm_clock_pct"] < 60 and load_bad:
+    reasons.append(
+        f"SM clock clamped to {result['sm_clock_mhz']}/{result['max_sm_clock_mhz']} MHz "
+        f"({result['sm_clock_pct']}%) under load ({', '.join(load_bad)})"
+    )
+
+result["reasons"] = reasons
+if reasons:
+    result["status"] = "gpu_throttled"
+    result["throttled"] = True
+    result["reason"] = "; ".join(reasons)
+else:
+    result["reason"] = "GPU compute performance within normal range"
+
+print(json.dumps(result, ensure_ascii=False))
+raise SystemExit(0)
+PY
+}
+
 # --- Workspace volume preflight helper ---
 # Returns JSON with status:
 #   - "no_volume"     (exit 2): /workspace is not mounted (sits on root container overlay /)
@@ -1310,6 +1628,111 @@ EOF
   echo "[warn][gpu_overload_ru] GPU на этом поде уже перегружен (${GPU_UTIL_SUMMARY}% загрузки GPU, ${GPU_POWER_SUMMARY}, ${GPU_VRAM_SUMMARY} занято вне контейнера) с самого начала до запуска ComfyUI — видеокарту нагружает сторонний процесс на самом хосте. Сам под штатно додеплоится до конца, но генерация будет сильно тормозить. Рекомендуем пересоздать под на другом хосте."
   echo "[warn][gpu_overload_agent] AGENT DEPLOYMENT WARNING: Host GPU is overloaded from the very beginning of pod startup (${GPU_UTIL_SUMMARY}% utilization). Do NOT stop deployment — let the pod deploy to completion, but warn the user prominently that the host GPU is overloaded by a host-level bug/process and recommend moving to another host."
   echo "[warn][gpu_overload_diag] ${GPU_OVERLOAD_DIAG}"
+fi
+
+# --- Host GPU performance & throttle preflight (non-blocking warning; pod deploys normally) ---
+echo "STAGE: Checking GPU performance"
+GPU_PERF_DIAG="$(gpu_perf_probe_json 2>&1 || true)"
+echo "[gpu] perf probe result: ${GPU_PERF_DIAG}"
+
+if parsed_perf_summary="$(GPU_PERF_JSON="$GPU_PERF_DIAG" python3 - <<'PY' 2>/dev/null
+import json, os
+try:
+    d = json.loads(os.environ.get("GPU_PERF_JSON", "{}"))
+except Exception:
+    raise SystemExit(1)
+
+gpu_name = str(d.get("gpu_name") or "GPU").replace("\t", " ").replace("\n", " ")
+measured = d.get("measured_tflops")
+expected = d.get("expected_tflops")
+pct = d.get("compute_pct")
+dtype = d.get("dtype") or "bf16"
+
+if pct is not None and measured is not None and expected is not None:
+    perf_str = f"{pct}% of normal ({measured} / ~{expected} TFLOPS {dtype})"
+elif measured is not None:
+    perf_str = f"{measured} TFLOPS {dtype} (baseline unknown)"
+else:
+    perf_str = f"n/a ({d.get('reason') or d.get('status') or 'unavailable'})"
+
+sm = d.get("sm_clock_mhz")
+sm_max = d.get("max_sm_clock_mhz")
+sm_pct = d.get("sm_clock_pct")
+if sm is not None and sm_max is not None and sm_pct is not None:
+    sm_str = f"{sm}/{sm_max} MHz ({sm_pct}%)"
+elif sm is not None:
+    sm_str = f"{sm} MHz"
+else:
+    sm_str = "n/a"
+
+p_draw = d.get("power_draw_w")
+p_lim = d.get("power_limit_w")
+if p_draw is not None and p_lim is not None:
+    pwr_str = f"{int(round(p_draw))}W/{int(round(p_lim))}W"
+elif p_draw is not None:
+    pwr_str = f"{int(round(p_draw))}W"
+else:
+    pwr_str = "n/a"
+
+temp_str = f"{d['temp_c']}C" if d.get("temp_c") is not None else "n/a"
+pstate_str = str(d.get("pstate") or "n/a")
+bad_flags = []
+for flag in (d.get("load_throttle_reasons") or []) + (d.get("idle_throttle_reasons") or []):
+    if flag != "GpuIdle" and flag not in bad_flags:
+        bad_flags.append(flag)
+throttle_str = ", ".join(bad_flags) if bad_flags else "none"
+pct_str = str(pct) if pct is not None else "?"
+reason_str = str(d.get("reason") or "throttled").replace("\t", " ").replace("\n", " ")
+
+print(f"{gpu_name}\t{perf_str}\t{sm_str}\t{pwr_str}\t{temp_str}\t{pstate_str}\t{throttle_str}\t{pct_str}\t{reason_str}")
+PY
+)"; then
+  IFS=$'\t' read -r GPU_PERF_NAME GPU_PERF_SUMMARY GPU_PERF_SM GPU_PERF_PWR GPU_PERF_TEMP GPU_PERF_PSTATE GPU_PERF_THROTTLE GPU_PERF_PCT GPU_PERF_REASON <<< "$parsed_perf_summary"
+  echo "[gpu] compute health: ${GPU_PERF_NAME} — ${GPU_PERF_SUMMARY} | SM: ${GPU_PERF_SM} | Power: ${GPU_PERF_PWR} | Temp: ${GPU_PERF_TEMP} | P-state: ${GPU_PERF_PSTATE} | Throttle: ${GPU_PERF_THROTTLE}"
+else
+  GPU_PERF_NAME="GPU"
+  GPU_PERF_SUMMARY="n/a"
+  GPU_PERF_SM="n/a"
+  GPU_PERF_PWR="n/a"
+  GPU_PERF_TEMP="n/a"
+  GPU_PERF_PSTATE="n/a"
+  GPU_PERF_THROTTLE="unknown"
+  GPU_PERF_PCT="?"
+  GPU_PERF_REASON="GPU compute throttling detected"
+fi
+
+if [[ "$GPU_PERF_DIAG" == *'"status": "gpu_throttled"'* ]] || [[ "$GPU_PERF_DIAG" == *'"throttled": true'* ]]; then
+  cat << 'EOF'
+   ██████╗ ██████╗ ██╗   ██╗    ████████╗██╗  ██╗██████╗  ██████╗ ████████╗████████╗██╗     ███████╗██████╗
+  ██╔════╝ ██╔══██╗██║   ██║    ╚══██╔══╝██║  ██║██╔══██╗██╔═══██╗╚══██╔══╝╚══██╔══╝██║     ██╔════╝██╔══██╗
+  ██║  ███╗██████╔╝██║   ██║       ██║   ███████║██████╔╝██║   ██║   ██║      ██║   ██║     █████╗  ██║  ██║
+  ██║   ██║██╔═══╝ ██║   ██║       ██║   ██╔══██║██╔══██╗██║   ██║   ██║      ██║   ██║     ██╔══╝  ██║  ██║
+  ╚██████╔╝██║     ╚██████╔╝       ██║   ██║  ██║██║  ██║╚██████╔╝   ██║      ██║   ███████╗███████╗██████╔╝
+   ╚═════╝ ╚═╝      ╚═════╝        ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝    ╚═╝      ╚═╝   ╚══════╝╚══════╝╚═════╝
+EOF
+  cat << EOF
+  ================================================================================
+  WARNING: GPU HARDWARE / POWER THROTTLING DETECTED (${GPU_PERF_PCT}% OF NORMAL COMPUTE)
+  --------------------------------------------------------------------------------
+  GPU: ${GPU_PERF_NAME} | Compute: ${GPU_PERF_SUMMARY}
+  SM Clock: ${GPU_PERF_SM} | Power: ${GPU_PERF_PWR} | Temp: ${GPU_PERF_TEMP} | P-state: ${GPU_PERF_PSTATE} | Flags: ${GPU_PERF_THROTTLE}
+  Reason: ${GPU_PERF_REASON}
+  This GPU is severely clock- or power-clamped on the host hardware (for example
+  stuck SW Power Cap / bad power delivery / thermal throttle). It cannot be fixed
+  from inside the container. Pod deployment continues normally, but inference will
+  be much slower than normal. Terminate and redeploy on a different host.
+
+  ВНИМАНИЕ: ОБНАРУЖЕН ТРОТТЛИНГ GPU НА ХОСТЕ (${GPU_PERF_PCT}% ОТ НОРМЫ)
+  Видеокарта аппаратно или программно зажата по частотам/питанию на стороне хоста
+  (например, зависший SW Power Cap или проблема с питанием/охлаждением). Исправить
+  это изнутри контейнера нельзя. Деплой продолжится штатно, но генерация будет
+  значительно медленнее нормы — пересоздайте под на другом хосте.
+  ================================================================================
+EOF
+  echo "[warn][gpu_throttle] GPU compute performance throttled: ${GPU_PERF_NAME} running at ${GPU_PERF_SUMMARY} (SM: ${GPU_PERF_SM}, Power: ${GPU_PERF_PWR}, Temp: ${GPU_PERF_TEMP}, P-state: ${GPU_PERF_PSTATE}, Throttle: ${GPU_PERF_THROTTLE}). Reason: ${GPU_PERF_REASON}"
+  echo "[warn][gpu_throttle_action] Deployment will continue normally, but inference speed on this GPU is degraded (${GPU_PERF_PCT}% of normal). Redeploy on a different host and report this pod ID to RunPod."
+  echo "[warn][gpu_throttle_ru] GPU на этом поде задушен хостом и работает на ${GPU_PERF_PCT}% от нормы (${GPU_PERF_SUMMARY}, SM: ${GPU_PERF_SM}, Power: ${GPU_PERF_PWR}, Throttle: ${GPU_PERF_THROTTLE}). Исправить изнутри контейнера нельзя — рекомендуем пересоздать под на другом хосте."
+  echo "[warn][gpu_throttle_diag] ${GPU_PERF_DIAG}"
 fi
 
 # --- Workspace volume preflight (halt if no volume mounted; warn if Global Volume) ---
