@@ -654,7 +654,7 @@ BAD_THROTTLE_REASONS = {
     "HwPowerBrakeSlowdown",
 }
 EXPECTED_BF16_TFLOPS = (
-    ("RTX 5090", 190.0),
+    ("RTX 5090", 240.0),
     ("RTX 5080", 100.0),
     ("RTX 5070 Ti", 80.0),
     ("RTX 5070", 55.0),
@@ -922,7 +922,12 @@ if idle_bad and (result["compute_pct"] is None or result["compute_pct"] < 85):
     reasons.append(f"stuck throttle flags at idle ({', '.join(idle_bad)})")
 
 load_bad = [r for r in result["load_throttle_reasons"] if r in BAD_THROTTLE_REASONS]
-if result["sm_clock_pct"] is not None and result["sm_clock_pct"] < 60 and load_bad:
+if (
+    result["sm_clock_pct"] is not None
+    and result["sm_clock_pct"] < 60
+    and load_bad
+    and (result["compute_pct"] is None or result["compute_pct"] < 85)
+):
     reasons.append(
         f"SM clock clamped to {result['sm_clock_mhz']}/{result['max_sm_clock_mhz']} MHz "
         f"({result['sm_clock_pct']}%) under load ({', '.join(load_bad)})"
