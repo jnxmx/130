@@ -137,6 +137,9 @@ RUN pip install --no-cache-dir -r requirements.txt && \
         face-alignment \
         onnxruntime-gpu \
         comfy-cli \
+        comfy-agent \
+        comfy-cli-slim \
+        comfy-agent-node \
         packaging \
         pyyaml \
         torchcodec \
