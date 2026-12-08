@@ -91,6 +91,7 @@ RUN apt update && apt install -y --no-install-recommends \
     libsm6 \
     libxext6 \
     libxrender1 \
+    openssl \
     fonts-dejavu-core \
     fonts-liberation \
     fontconfig \
@@ -137,7 +138,7 @@ RUN pip install --no-cache-dir -r requirements.txt && \
         face-alignment \
         onnxruntime-gpu \
         comfy-cli \
-        comfy-agent \
+        "comfy-agent[go-nonfree]" \
         comfy-cli-slim \
         comfy-agent-node \
         packaging \

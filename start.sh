@@ -4000,7 +4000,7 @@ launch_comfyui_runtime() {
   if [[ "${NEW_MANAGER:-0}" == "1" ]]; then
     comfy_args+=(--enable-manager)
   fi
-  if [[ "${NIGHTLY_COMFYUI:-0}" == "1" ]]; then
+  if [[ "${ENABLE_AGENT:-1}" != "0" ]] && { [[ "${NIGHTLY_COMFYUI:-0}" == "1" ]] || "$VIRTUAL_ENV/bin/python" -c "import comfy_agent" >/dev/null 2>&1; }; then
     comfy_args+=(--enable-agent)
   fi
   if [[ "${DISABLE_PM:-0}" == "1" ]]; then
