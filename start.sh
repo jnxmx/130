@@ -4001,6 +4001,18 @@ launch_comfyui_runtime() {
     comfy_args+=(--enable-manager)
   fi
   if [[ "${ENABLE_AGENT:-1}" != "0" ]] && { [[ "${NIGHTLY_COMFYUI:-0}" == "1" ]] || "$VIRTUAL_ENV/bin/python" -c "import comfy_agent" >/dev/null 2>&1; }; then
+    if [[ -z "${COMFY_BIN:-}" ]]; then
+      for _cb in "${VIRTUAL_ENV}/bin/comfy-cli-slim" "${VIRTUAL_ENV}/bin/comfy" "/usr/local/bin/comfy-cli-slim" "/usr/local/bin/comfy"; do
+        if [[ -x "$_cb" ]]; then
+          export COMFY_BIN="$_cb"
+          break
+        fi
+      done
+      if [[ -z "${COMFY_BIN:-}" ]]; then
+        _cb="$(command -v comfy-cli-slim || command -v comfy || true)"
+        [[ -n "$_cb" ]] && export COMFY_BIN="$_cb"
+      fi
+    fi
     comfy_args+=(--enable-agent)
   fi
   if [[ "${DISABLE_PM:-0}" == "1" ]]; then
