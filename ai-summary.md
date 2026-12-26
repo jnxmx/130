@@ -123,10 +123,10 @@ The template includes multiple defensive hooks designed to mitigate common failu
 
 ### Hook D: Multi-Architecture SageAttention & CUDA Forward Compatibility
 - **Target Files**: [dockerfile](file:///Users/jnx/Documents/GitHub/130/dockerfile) & [start.sh](file:///Users/jnx/Documents/GitHub/130/start.sh)
-- **Problem**: `SageAttention` requires native SASS kernels compiled for the exact PyTorch/CUDA stack and GPU architecture (`sm_80`/`86`/`89`/`90a`/`120`). Additionally, `cuda-compat-13-0` in the base image can break consumer GeForce GPUs (`cuInit 804`) if auto-activated by the container runtime, while datacenter GPUs need it on older 12.8/12.9 hosts.
+- **Problem**: `SageAttention` requires native SASS kernels compiled for the exact PyTorch/CUDA stack and GPU architecture (`sm_80`/`86`/`89`/`90a`/`120`). Additionally, `cuda-compat-13-3` in the base image must only be activated when `cuInit(0)` succeeds, falling back cleanly to native CUDA 13 minor-version compatibility on CUDA 13.0+ (`580+`) GeForce drivers if forward-compat is rejected.
 - **Mechanism**:
-  - `setup_cuda_compat` probes `cuInit(0)` before CUDA preflight: disables runtime-injected compat on GeForce or up-to-date hosts, and enables `/opt/cuda-compat` only on supported datacenter GPUs running on older host drivers (opt-out via `DISABLE_CUDA_COMPAT=1`).
-  - Uses the pre-baked multi-architecture `SageAttention 2.2.0+torch2.10.0.cu130.sm90fix1` wheel (`SM 8.0 / 8.6 / 8.9 / 9.0a / 12.0`) directly from system `dist-packages` for both ComfyUI and Fizgig.
+  - `setup_cuda_compat` probes `cuInit(0)` before CUDA preflight: disables broken runtime-injected compat, enables `/opt/cuda-compat` when `cuInit(0)` passes on older drivers, and falls back to native CUDA 13.0+ minor-version compatibility when needed (opt-out via `DISABLE_CUDA_COMPAT=1`).
+  - Uses the pre-baked multi-architecture `SageAttention 2.2.0+torch2.13.0.cu132.sm90fix1` wheel (`SM 8.0 / 8.6 / 8.9 / 9.0a / 12.0`) with `PyTorch 2.13.0+cu132` directly from system `dist-packages` for both ComfyUI and Fizgig.
   - At startup, `verify_sageattention_runtime` removes any stale venv-local `sageattention` override (e.g. from legacy persisted archives or PyPI `1.x`) and restores links to the image's multi-arch wheel.
 
 ### Hook E: Fizgig Authentication Bypass & Shared Models Integration

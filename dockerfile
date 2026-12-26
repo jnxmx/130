@@ -1,4 +1,4 @@
-FROM runpod/comfyui:2.5.0-comfyuiv0.45.0-cuda13.0
+FROM runpod/comfyui:4.2.1-comfyuiv0.48.0-cuda13.3
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Europe/London \
@@ -6,8 +6,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     SHELL=/bin/bash \
     NVIDIA_DRIVER_CAPABILITIES=all
 
-# Drop unused RunPod baked ComfyUI copy and auth proxy (~500 MB) — we manage /Comfy & nginx directly
-RUN rm -rf /opt/comfyui-baked /opt/comfyui-auth-proxy
+# Drop unused RunPod baked ComfyUI copy, auth proxy, and Quantum FileBrowser config (~500 MB) — we manage /Comfy & nginx directly
+RUN rm -rf /opt/comfyui-baked /opt/comfyui-auth-proxy /etc/filebrowser
 
 # Initialize /etc/pip/constraints.txt BEFORE any pip install so nothing can alter the CUDA/Torch/SageAttention foundation
 RUN mkdir -p /etc/pip && \
@@ -39,12 +39,14 @@ for pkg in ("torch", "torchvision", "torchaudio", "bitsandbytes", "onnxruntime-g
 print("\n".join(lines))
 PY
 
-ENV PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cu130" \
-    UV_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cu130" \
+ENV PIP_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cu132 https://download.pytorch.org/whl/cpu" \
+    UV_EXTRA_INDEX_URL="https://download.pytorch.org/whl/cu132 https://download.pytorch.org/whl/cpu" \
+    UV_INDEX_STRATEGY="unsafe-best-match" \
     PIP_CONSTRAINT="/etc/pip/constraints.txt" \
     PIP_BUILD_CONSTRAINT="/etc/pip/constraints.txt" \
     UV_CONSTRAINT="/etc/pip/constraints.txt" \
-    UV_BUILD_CONSTRAINT="/etc/pip/constraints.txt"
+    UV_BUILD_CONSTRAINT="/etc/pip/constraints.txt" \
+    FILEBROWSER_CONFIG=""
 
 # Install system dependencies (extra EGL/OpenGL/Vulkan libraries & utilities missing in base image)
 RUN apt update && apt install -y --no-install-recommends \
@@ -106,10 +108,15 @@ RUN pip install --no-cache-dir \
     ipywidgets && \
     python3 -m ipykernel install --name "python3" --display-name "Python 3"
 
-# Preserve base image's patched FileBrowser if present; otherwise install it
-RUN if ! command -v filebrowser >/dev/null 2>&1; then \
-        curl -fsSL https://raw.githubusercontent.com/filebrowser/get/master/get.sh | bash; \
-    fi
+# Ensure classic FileBrowser v2.63.23 (base 4.x ships FileBrowser Quantum, whose CLI flags differ from start.sh)
+RUN if ! filebrowser config --help >/dev/null 2>&1; then \
+        curl -fsSL https://github.com/filebrowser/filebrowser/releases/download/v2.63.23/linux-amd64-filebrowser.tar.gz -o /tmp/fb.tar.gz && \
+        echo "b14db2bb8033caa3f80205eb6578b2ed0744ebd9e716b790bc4a9703ce909e88  /tmp/fb.tar.gz" | sha256sum -c - && \
+        tar -xzf /tmp/fb.tar.gz -C /usr/local/bin filebrowser && \
+        chmod +x /usr/local/bin/filebrowser && \
+        rm -f /tmp/fb.tar.gz; \
+    fi && \
+    filebrowser config --help >/dev/null
 
 # Ensure python symlink exists for python3
 RUN ln -sf $(which python3) /usr/local/bin/python || true

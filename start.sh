@@ -13,7 +13,7 @@ exec > >(tee -a "$LOG_FILE") 2>&1
 export VIRTUAL_ENV
 
 # Container script version marker
-SCRIPT_VERSION="v2.2.1-build-patch-cuda130"
+SCRIPT_VERSION="v2.3.0-cuda133-torch213"
 echo "========================================================"
 echo "[init] Starting container script version: $SCRIPT_VERSION"
 echo "========================================================"
@@ -28,13 +28,14 @@ ENABLE_RUNTIME_REPO_UPDATES="${ENABLE_RUNTIME_REPO_UPDATES:-1}"
 export PIP_CACHE_DIR="${PIP_CACHE_DIR:-/root/.cache/pip}"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-/root/.cache/uv}"
 mkdir -p "$PIP_CACHE_DIR" "$UV_CACHE_DIR" 2>/dev/null || true
-PYTORCH_WHL_INDEX="${PYTORCH_WHL_INDEX:-https://download.pytorch.org/whl/cu130}"
+PYTORCH_WHL_INDEX="${PYTORCH_WHL_INDEX:-https://download.pytorch.org/whl/cu132 https://download.pytorch.org/whl/cpu}"
 if [[ -z "${PIP_EXTRA_INDEX_URL:-}" ]]; then
   export PIP_EXTRA_INDEX_URL="$PYTORCH_WHL_INDEX"
 fi
 if [[ -z "${UV_EXTRA_INDEX_URL:-}" ]]; then
   export UV_EXTRA_INDEX_URL="$PYTORCH_WHL_INDEX"
 fi
+export UV_INDEX_STRATEGY="${UV_INDEX_STRATEGY:-unsafe-best-match}"
 # Keep pip and uv aligned with the image's runtime foundation during custom node installs.
 DEFAULT_PYTHON_CONSTRAINTS="/etc/pip/constraints.txt"
 if [[ -z "${PIP_CONSTRAINT:-}" && -f "$DEFAULT_PYTHON_CONSTRAINTS" ]]; then
@@ -46,7 +47,7 @@ if [[ -n "${PIP_CONSTRAINT:-}" ]]; then
   export UV_BUILD_CONSTRAINT="${UV_BUILD_CONSTRAINT:-$PIP_CONSTRAINT}"
   echo "[deps] python install constraints: $PIP_CONSTRAINT"
 fi
-echo "[deps] extra package index: $PYTORCH_WHL_INDEX"
+echo "[deps] extra package index: ${PIP_EXTRA_INDEX_URL:-$PYTORCH_WHL_INDEX}"
 
 # --- Optional uv (fast installer; enabled by default) ---
 MANAGER_USE_UV="${MANAGER_USE_UV:-1}"
@@ -1519,7 +1520,11 @@ setup_cuda_compat() {
       804) reason="this GPU does not support CUDA forward compatibility (GeForce cards are not supported)" ;;
       803) reason="host driver branch is not supported by bundled compat driver" ;;
     esac
-    CUDA_COMPAT_STATUS="UNAVAILABLE (host driver CUDA $host_ver < image CUDA $compat_ver; $reason)$runtime_note"
+    if (( ${host_ver:-0} >= 13000 )); then
+      CUDA_COMPAT_STATUS="not enabled ($reason); using native CUDA $host_ver minor-version compatibility$runtime_note"
+    else
+      CUDA_COMPAT_STATUS="UNAVAILABLE (host driver CUDA $host_ver < image CUDA $compat_ver; $reason)$runtime_note"
+    fi
   fi
 
   echo "[cuda] CUDA forward compat: $CUDA_COMPAT_STATUS"
@@ -4164,6 +4169,7 @@ export UV_CONSTRAINT
 export UV_BUILD_CONSTRAINT
 export PIP_EXTRA_INDEX_URL
 export UV_EXTRA_INDEX_URL
+export UV_INDEX_STRATEGY
 export LD_LIBRARY_PATH
 
 spawn_app_session() {
