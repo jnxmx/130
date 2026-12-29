@@ -492,13 +492,28 @@ nav .action:hover i.material-icons {
   color: #f5f5f7 !important;
 }
 
+nav > div.credits,
 nav > div:has(.vue-simple-progress) {
-  margin-top: 14px !important;
+  display: block !important;
+  width: auto !important;
+  margin: 14px 0 6px !important;
   padding: 12px 10px 4px !important;
   border-top: 1px solid rgba(255, 255, 255, 0.06) !important;
   font-size: 11.5px !important;
-  color: #8f8f8f !important;
+  line-height: 1.45 !important;
+  color: #a1a1aa !important;
   font-variant-numeric: tabular-nums !important;
+  text-align: left !important;
+}
+
+nav > div.credits br,
+nav > div:has(.vue-simple-progress) br {
+  display: none !important;
+}
+
+nav > div.credits > div:first-child,
+nav > div:has(.vue-simple-progress) > div:first-child {
+  margin-bottom: 8px !important;
 }
 
 nav .vue-simple-progress {
@@ -514,7 +529,7 @@ nav .vue-simple-progress-bar {
   border-radius: 999px !important;
 }
 
-nav .credits {
+nav p.credits {
   display: none !important;
 }
 

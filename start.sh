@@ -660,6 +660,7 @@ EXPECTED_BF16_TFLOPS = (
     ("RTX 5070 Ti", 80.0),
     ("RTX 5070", 55.0),
     ("RTX PRO 6000", 220.0),
+    ("RTX PRO 4000", 70.0),
     ("RTX 4090", 145.0),
     ("RTX 4080 SUPER", 85.0),
     ("RTX 4080", 80.0),
@@ -2229,6 +2230,7 @@ if [[ -d "$FILEBROWSER_BRANDING_DIR" ]]; then
     --branding.files "$FILEBROWSER_BRANDING_DIR" \
     --branding.theme dark \
     --branding.disableExternal \
+    --branding.disableUsedPercentage=false \
     --hideDotfiles >/dev/null 2>&1 || true
   filebrowser -d "$FILEBROWSER_DB" --address=0.0.0.0 --port=8080 --root=/workspace/ --noauth &
 else
